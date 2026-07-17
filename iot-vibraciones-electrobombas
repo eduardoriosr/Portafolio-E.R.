@@ -1,0 +1,495 @@
+import streamlit as st
+import socket
+import struct
+import time
+import threading
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+from collections import deque
+from datetime import datetime
+from streamlit.runtime.scriptrunner import add_script_run_ctx
+
+# =======================================================
+# 1. CONFIGURACIÓN
+# =======================================================
+st.set_page_config(page_title="Monitoreo ISO 10816", layout="wide", page_icon="🛡")
+
+# =======================================================
+# 2. Estilo CSS
+# =======================================================
+st.markdown("""
+<style>
+    /* Importar fuente técnica 'Roboto Mono' para datos y 'Oswald' para títulos */
+    @import url('https://fonts.googleapis.com/css2?family=Oswald:wght@400;600&family=Roboto+Mono:wght@400;700&display=swap');
+
+    /* Fondo general y reset */
+    .stApp {
+        background-color: #0E1117;
+    }
+    
+    /* Estilo de Tarjeta de Estado (Hero Section) */
+    .status-card {
+        background: linear-gradient(145deg, #1E1E1E, #252526);
+        padding: 25px;
+        border-radius: 12px;
+        border-left: 8px solid #4CAF50; /* Color dinámico */
+        box-shadow: 0 10px 20px rgba(0,0,0,0.5);
+        margin-bottom: 25px;
+        animation: fadeIn 0.5s ease-in-out;
+    }
+
+    /* Títulos */
+    .status-title { 
+        font-family: 'Oswald', sans-serif; 
+        font-size: 2.2em; 
+        font-weight: 600; 
+        margin: 0; 
+        letter-spacing: 1px;
+        color: #FFFFFF; 
+    }
+    
+    /* Textos descriptivos */
+    .label-grey { 
+        color: #B0BEC5; 
+        font-size: 0.85em; 
+        text-transform: uppercase; 
+        letter-spacing: 1px; 
+    }
+    
+    .val-white { 
+        font-family: 'Roboto Mono', monospace; 
+        color: #E3F2FD; 
+        font-weight: 700; 
+        font-size: 1.2em; 
+    }
+
+    /* Métricas personalizadas (KPI Cards) */
+    div[data-testid="stMetric"] {
+        background-color: #161920;
+        border: 1px solid #30363D;
+        padding: 15px;
+        border-radius: 8px;
+        box-shadow: 0 2px 5px rgba(0,0,0,0.2);
+    }
+    div[data-testid="stMetricLabel"] {
+        font-size: 0.8rem !important;
+        color: #8b949e !important;
+    }
+    div[data-testid="stMetricValue"] {
+        font-family: 'Roboto Mono', monospace;
+        font-size: 1.8rem !important;
+        color: #58a6ff !important;
+    }
+
+    /* Animación simple */
+    @keyframes fadeIn {
+        0% { opacity: 0; transform: translateY(-10px); }
+        100% { opacity: 1; transform: translateY(0); }
+    }
+</style>
+""", unsafe_allow_html=True)
+
+UDP_IP = "0.0.0.0"
+UDP_PORT = 5005
+BUFFER_SIZE = 1024 
+
+# =======================================================
+# 3. GESTIÓN DE ESTADO
+# =======================================================
+if "data_lock" not in st.session_state: st.session_state.data_lock = threading.Lock()
+
+if "data_buffer" not in st.session_state:
+    st.session_state.data_buffer = {
+        'ax': deque(maxlen=BUFFER_SIZE), 'ay': deque(maxlen=BUFFER_SIZE), 
+        'az': deque(maxlen=BUFFER_SIZE), 'temp': deque(maxlen=BUFFER_SIZE), 
+        't': deque(maxlen=BUFFER_SIZE)
+    }
+
+if "running" not in st.session_state: st.session_state.running = False
+if "curr_color" not in st.session_state: st.session_state.curr_color = "#4CAF50"
+if "curr_msg" not in st.session_state: st.session_state.curr_msg = "SISTEMA LISTO"
+if "hist_fault" not in st.session_state: st.session_state.hist_fault = "--"
+if "hist_reco" not in st.session_state: st.session_state.hist_reco = "--"
+if "hist_time" not in st.session_state: st.session_state.hist_time = "--:--:--"
+if "debug_logic" not in st.session_state: st.session_state.debug_logic = ""
+
+# =======================================================
+# 4. WORKER UDP
+# =======================================================
+def udp_worker():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind((UDP_IP, UDP_PORT))
+    sock.settimeout(1.0) 
+
+    local_buf = st.session_state.data_buffer
+    
+    while st.session_state.running:
+        try:
+            data, _ = sock.recvfrom(1024)
+            if len(data) == 28: 
+                vals = struct.unpack("fffffff", data)
+                if any(np.isnan(vals)) or any(np.isinf(vals)): continue
+
+                with st.session_state.data_lock:
+                    local_buf['t'].append(datetime.now())
+                    local_buf['ax'].append(vals[0])
+                    local_buf['ay'].append(vals[1])
+                    local_buf['az'].append(vals[2])
+                    local_buf['temp'].append(vals[6])
+        except:
+            continue
+    sock.close()
+
+# =======================================================
+# 5. MATEMÁTICA AGRESIVA 
+# =======================================================
+def robust_integration(accel_array, fs):
+    if len(accel_array) < 10 or fs <= 0: return np.zeros_like(accel_array)
+    
+    accel_clean = np.nan_to_num(accel_array, nan=0.0)
+    accel_ms2 = accel_clean * 9.80665
+    accel_centered = accel_ms2 - np.mean(accel_ms2)
+
+    # --- ZONA MUERTA (Recent Window) ---
+    # Mira solo los últimos 0.5s para decidir si corta a cero
+    check_window = 50
+    if len(accel_centered) > check_window:
+        recent_energy = np.std(accel_centered[-check_window:])
+    else:
+        recent_energy = np.std(accel_centered)
+    
+    if recent_energy < 0.08: # Umbral de corte
+        return np.zeros_like(accel_array)
+
+    dt = 1.0 / fs
+    vel_ms = np.cumsum(accel_centered) * dt
+    
+    # Usamos High-Pass simple (restar media) en lugar de tendencia lineal.
+    # Esto evita que el valor RMS baile cuando la onda termina arriba o abajo.
+    vel_final = vel_ms - np.mean(vel_ms)
+    
+    return vel_final * 1000.0
+
+# =======================================================
+# 6. SIDEBAR
+# =======================================================
+st.title("🛡 Monitoreo de electrobomba mediante IoT")
+
+with st.sidebar:
+    st.header("⚙ Configuración")
+    rpm = st.slider("RPM Motor", 600, 3600, 1750, step=10)
+    hz_ref = rpm / 60.0
+    st.info(f"Frecuencia 1x: **{hz_ref:.2f} Hz**")
+    
+    st.divider()
+    
+    c1, c2 = st.columns(2)
+    if c1.button("▶ INICIAR", type="primary", disabled=st.session_state.running):
+        st.session_state.running = True
+        with st.session_state.data_lock:
+            for k in st.session_state.data_buffer: st.session_state.data_buffer[k].clear()
+        t = threading.Thread(target=udp_worker)
+        add_script_run_ctx(t)
+        t.start()
+        st.rerun()
+
+    if c2.button("⛔ DETENER", disabled=not st.session_state.running):
+        st.session_state.running = False
+        st.rerun()
+
+    st.divider()
+    freeze_plot = st.checkbox("❄️ Congelar Gráficas para Análisis")
+    # ---INPUTS ---
+    # Usamos 'key' para vincular directamente con session_state.
+    # Esto garantiza que el valor que ves es el que usa el código.
+    st.markdown("### 🎚️ Límites de Alarma")
+    st.number_input("Límite ALERTA (mm/s)", value=4.5, step=1.0, key="user_warn")
+    st.number_input("Límite CRÍTICO (mm/s)", value=7.1, step=1.0, key="user_crit")
+
+  
+# =======================================================
+# 7. LÓGICA PRINCIPAL
+# =======================================================
+# --- CSV ---
+if not st.session_state.running and len(st.session_state.data_buffer['t']) > 0:
+    st.success("✅ Datos listos.")
+    df_exp = pd.DataFrame({
+        'Timestamp': list(st.session_state.data_buffer['t']),
+        'Ax': list(st.session_state.data_buffer['ax']),
+        'Ay': list(st.session_state.data_buffer['ay']),
+        'Az': list(st.session_state.data_buffer['az']),
+        'Temp': list(st.session_state.data_buffer['temp'])
+    })
+    csv = df_exp.to_csv(index=False).encode('utf-8')
+    st.download_button("📥 DESCARGAR CSV", csv, f"data_{datetime.now().strftime('%H%M%S')}.csv", "text/csv", type="primary")
+    st.divider()
+
+# --- RECUPERAR VALORES REALES DE LOS INPUTS ---
+# Usamos las llaves definidas arriba. Esto soluciona la desconexión.
+LIMIT_WARN = st.session_state.user_warn
+LIMIT_CRIT = st.session_state.user_crit
+
+st.info(f"""
+    **Valores Activos Confirmados:**
+    ⚠️ Alerta: **{LIMIT_WARN}** mm/s
+    🔴 Crítico: **{LIMIT_CRIT}** mm/s
+    """)
+
+# --- TARJETA DE ESTADO ---
+border = st.session_state.curr_color
+debug_info = st.session_state.debug_logic
+
+st.markdown(f"""
+<div class="status-card" style="border-left: 10px solid {st.session_state.curr_color};">
+        <div>
+            <span class="label-grey">📢 Estado Actual:</span><br>
+            <span class="status-title" style="color:{st.session_state.curr_color};">
+                {st.session_state.curr_msg}
+            </span>
+        </div>
+        <div class="history-box">
+            <div style="display:flex; justify-content:space-between;">
+                <div><span class="label-grey">🛑 Última Falla:</span><br><span class="val-white">{st.session_state.hist_fault}</span></div>
+                <div style="text-align:right;"><span class="label-grey">🕒 Hora:</span><br><span class="val-white">{st.session_state.hist_time}</span></div>
+            </div>
+            <div style="margin-top:5px;"><span class="label-grey">🔧 Recomendación:</span><br><span class="reco-blue">{st.session_state.hist_reco}</span></div>
+        </div>
+    </div>
+""", unsafe_allow_html=True)
+
+# --- Parámetros ---
+axis_sel = st.selectbox("Eje de Análisis:", ["Vector Total", "Eje X (Radial)", "Eje Y (Axial)", "Eje Z (Radial)"])
+
+if st.session_state.running:
+    with st.session_state.data_lock:
+        raw_ax = np.array(st.session_state.data_buffer['ax'])
+        raw_ay = np.array(st.session_state.data_buffer['ay'])
+        raw_az = np.array(st.session_state.data_buffer['az'])
+        raw_t_list = list(st.session_state.data_buffer['t'])
+        raw_temp = list(st.session_state.data_buffer['temp'])
+
+    # --- CORRECCIÓN DE ESTABILIDAD ---
+        # Fijamos fs a 200.0 Hz. Esto sincroniza la matemática del Dashboard 
+        # con la velocidad de envío de la Raspberry Pi Pico (5ms).
+        fs = 200.0
+
+        vx = robust_integration(raw_ax, fs)
+        vy = robust_integration(raw_ay, fs)
+        vz = robust_integration(raw_az, fs)
+        v_tot = np.sqrt(vx**2 + vy**2 + vz**2)
+
+        lookback = 400 
+        idx = -lookback if len(vx) > lookback else 0
+        
+        rms_x = np.nan_to_num(np.sqrt(np.mean(vx[idx:]**2)))
+        rms_y = np.nan_to_num(np.sqrt(np.mean(vy[idx:]**2)))
+        rms_z = np.nan_to_num(np.sqrt(np.mean(vz[idx:]**2)))
+        rms_tot = np.nan_to_num(np.sqrt(np.mean(v_tot[idx:]**2)))
+
+        rms_map = {'Eje X (Radial)': rms_x, 'Eje Y (Axial)': rms_y, 'Eje Z (Radial)': rms_z}
+        worst_axis = max(rms_map, key=rms_map.get)
+        max_val = rms_map[worst_axis]
+
+        # --- LÓGICA DE COMPARACIÓN (USANDO LAS LLAVES SEGURAS) ---
+     
+        if max_val >= LIMIT_WARN:
+            
+            # --- AQUÍ DECIDIMOS EL COLOR Y LA GRAVEDAD ---
+            if max_val >= LIMIT_CRIT:
+                # Caso CRÍTICO (Rojo)
+                st.session_state.curr_color = "#F44336"
+                sev_label = "CRÍTICO"
+            else:
+                # Caso ALERTA (Naranja) -> Aquí está tu restricción
+                st.session_state.curr_color = "#FF9800" 
+                sev_label = "ALERTA"
+            
+            # Actualizamos el mensaje de estado
+            st.session_state.curr_msg = f"{sev_label} - {worst_axis}"
+            
+            # Debug para verificar lógica
+            st.session_state.debug_logic = f"Valor: {max_val:.2f} (Rango {sev_label})"
+
+            # ---------------------------------------------------------
+            # A partir de aquí, el análisis FFT es IGUAL para ambos casos
+            # (Tanto Alerta como Crítico necesitan saber QUÉ está fallando)
+            # ---------------------------------------------------------
+
+            # 2. Selección de señal culpable
+            if worst_axis == 'Eje X (Radial)': sig = vx
+            elif worst_axis == 'Eje Y (Axial)': sig = vy
+            else: sig = vz
+            
+            # 3. Cálculo FFT
+            N = len(sig)
+            fft_v = np.abs(np.fft.rfft(sig * np.hanning(N))) * 2 / N
+            fft_f = np.fft.rfftfreq(N, 1/fs)
+            
+            mask = fft_f > 2
+            peak_hz = 0
+            if np.any(mask): 
+                idx_p = np.argmax(fft_v[mask]) + np.sum(~mask)
+                peak_hz = fft_f[idx_p]
+
+            # 4. Árbol de Fallas (Diagnóstico)
+            tol = 0.15 
+            
+            if (1-tol)*hz_ref <= peak_hz <= (1+tol)*hz_ref:
+                desc = "DESALINEACIÓN" if worst_axis == 'Eje Y (Axial)' else "DESBALANCEO"
+                rec = "Verificar acople o balancear rotor."
+            
+            elif (2-tol)*hz_ref <= peak_hz <= (2+tol)*hz_ref:
+                desc = "DESALINEACIÓN (2x)"
+                rec = "Alinear ejes motor-carga."
+            
+            elif (3-tol)*hz_ref <= peak_hz <= (3+tol)*hz_ref:
+                desc = "HOLGURA MECÁNICA (3x)"
+                rec = "Apretar pernos de anclaje."
+            
+            elif peak_hz > 3.5*hz_ref:
+                desc = "RODAMIENTOS"
+                rec = "Verificar lubricación."
+            
+            else:
+                desc = f"Vibración ({peak_hz:.1f}Hz)"
+                rec = "Inspección visual."
+            
+            # 5. Guardar en Historial (Persistente)
+            st.session_state.hist_fault = f"{desc} - {worst_axis}"
+            st.session_state.hist_reco = rec
+            st.session_state.hist_time = datetime.now().strftime("%H:%M:%S")
+
+        else:
+            # --- ESTADO NORMAL (Verde) ---
+            st.session_state.curr_color = "#4CAF50"
+            st.session_state.curr_msg = "OPERACIÓN NORMAL"
+            st.session_state.debug_logic = f"Valor: {max_val:.2f} (OK)"
+            
+            # No borramos el historial para mantener el registro en pantalla
+            
+# =======================================================
+# 8. VISUALIZACIÓN PROFESIONAL 
+# =======================================================
+      
+        # 1. Preparación de colores y datos
+        if axis_sel == "Vector Total": plot_y = v_tot; col = '#00CC96'
+        elif axis_sel == "Eje X (Radial)": plot_y = vx; col = '#EF553B'
+        elif axis_sel == "Eje Y (Axial)": plot_y = vy; col = '#AB63FA'
+        else: plot_y = vz; col = '#FFA15A'
+
+        def get_rgba(hex_code, alpha=0.2):
+            try:
+                hex_code = hex_code.lstrip('#')
+                return f"rgba({int(hex_code[0:2], 16)}, {int(hex_code[2:4], 16)}, {int(hex_code[4:6], 16)}, {alpha})"
+            except: return f"rgba(0, 255, 0, {alpha})"
+
+        fill_color = get_rgba(col, 0.2)
+        
+        # 2. Panel Superior: Velocímetro (1/3) y Datos (2/3)
+        c_gauge, c_metrics = st.columns([1, 2])
+
+        with c_gauge:
+            # --- VELOCÍMETRO (GAUGE) ---
+            # Configurado para ser compacto y legible
+            fig_gauge = go.Figure(go.Indicator(
+                mode = "gauge+number",
+                value = max_val, # Valor ISO
+                title = {'text': "RMS (ISO)", 'font': {'size': 15, 'color': '#ccc'}},
+                number = {'font': {'size': 32, 'family': "Roboto Mono"}, 'suffix': ""}, 
+                gauge = {
+                    'axis': {'range': [0, max(LIMIT_CRIT * 1.5, 10)], 'tickwidth': 1, 'tickcolor': "white"},
+                    'bar': {'color': st.session_state.curr_color}, 
+                    'bgcolor': "rgba(0,0,0,0)",
+                    'borderwidth': 2,
+                    'bordercolor': "#444",
+                    'steps': [
+                        {'range': [0, LIMIT_WARN], 'color': 'rgba(76, 175, 80, 0.1)'},
+                        {'range': [LIMIT_WARN, LIMIT_CRIT], 'color': 'rgba(255, 152, 0, 0.1)'},
+                        {'range': [LIMIT_CRIT, max(LIMIT_CRIT * 1.5, 10)], 'color': 'rgba(244, 67, 54, 0.1)'}
+                    ],
+                    'threshold': {
+                        'line': {'color': "red", 'width': 4},
+                        'thickness': 0.75,
+                        'value': LIMIT_CRIT}
+                }
+            ))
+            # Ajuste de altura y márgenes para centrar
+            fig_gauge.update_layout(height=180, margin=dict(l=30,r=30,t=50,b=10), paper_bgcolor='rgba(0,0,0,0)')
+            # Usamos width="stretch" para evitar el warning
+            st.plotly_chart(fig_gauge, width="stretch")
+
+        with c_metrics:
+            # --- MATRIZ DE DATOS ---
+            st.markdown("<div style='height: 15px;'></div>", unsafe_allow_html=True) 
+            
+            # Fila 1: Vibración (ISO y Pico)
+            m1, m2 = st.columns(2)
+            m1.metric("📊 RMS (Norma ISO)", f"{max_val:.2f} mm/s", help="Valor usado para alarmas según ISO 10816")
+            m2.metric("📈 Valor Pico", f"{np.max(np.abs(plot_y)):.2f} mm/s", help="Amplitud máxima absoluta")
+
+            st.divider() 
+            
+            # Fila 2: Entorno (Hz y Temp)
+            m3, m4 = st.columns(2)
+            m3.metric("⚡ Frecuencia", f"{fs:.0f} Hz")
+            m4.metric("🌡 Temperatura", f"{raw_temp[-1] if raw_temp else 0:.1f} °C")
+
+        # 3. Gráficas de Detalle
+        g1, g2 = st.columns([2, 1])
+
+        # --- GRÁFICA TIEMPO ---
+        viz_w = 300 
+        y_viz = plot_y[-viz_w:] if len(plot_y) > viz_w else plot_y
+        y_scale = max(LIMIT_CRIT * 1.5, 5.0)
+
+        fig_t = go.Figure()
+        fig_t.add_trace(go.Scatter(y=y_viz, mode='lines', fill='tozeroy', fillcolor=fill_color,
+                                   line=dict(color=col, width=2), name="Amplitud"))
+        fig_t.update_layout(
+            title=dict(text=f"🌊 Forma de Onda - {axis_sel}", font=dict(size=14, color="#ccc")),
+            height=300, template="plotly_dark", paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)',uirevision='true',
+            yaxis=dict(range=[-y_scale, y_scale] if axis_sel != "Vector Total" else [0, y_scale], gridcolor='#333'),
+            xaxis=dict(showticklabels=False, showgrid=False, fixedrange=True),
+            margin=dict(l=40, r=20, t=40, b=20), showlegend=False
+        )
+        # CORRECCIÓN: width="stretch"
+        g1.plotly_chart(fig_t, width="stretch")
+
+        # --- GRÁFICA FFT ---
+        N_fft = len(plot_y)
+        yf = np.abs(np.fft.rfft(plot_y * np.hanning(N_fft))) * 2 / N_fft
+        xf = np.fft.rfftfreq(N_fft, 1/fs)
+        yf[0] = 0
+        fft_scale = max(LIMIT_CRIT * 1.2, 2.0)
+
+        fig_f = go.Figure()
+        fig_f.add_trace(go.Scatter(x=xf, y=yf, mode='lines', fill='tozeroy', fillcolor='rgba(130, 177, 255, 0.1)', 
+                                   line=dict(color='#82B1FF', width=1), name="Espectro"))
+        
+        for i, (mult, color, lbl) in enumerate([(1, 'green', '1x'), (2, 'yellow', '2x'), (3, 'red', '3x')]):
+            hz_pos = hz_ref * mult
+            if hz_pos < max(hz_ref*4, 100):
+                fig_f.add_vline(x=hz_pos, line_dash="dash", line_width=1, line_color=color, opacity=0.7)
+                fig_f.add_annotation(x=hz_pos, y=fft_scale, text=lbl, showarrow=False, yshift=10, font=dict(color=color, size=10))
+
+        fig_f.update_layout(
+            title=dict(text="📊 Espectro FFT", font=dict(size=14, color="#ccc")),
+            height=300, template="plotly_dark", paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)',uirevision='true',
+            xaxis=dict(range=[0, max(hz_ref*4, 100)], title="Hz", gridcolor='#333'),
+            yaxis=dict(range=[0, fft_scale], gridcolor='#333'),
+            margin=dict(l=40, r=20, t=40, b=20), showlegend=False
+        )
+        # CORRECCIÓN: width="stretch"
+        g2.plotly_chart(fig_f, width="stretch")
+
+ # --- LÓGICA DE ACTUALIZACIÓN / CONGELAMIENTO ---
+    if not freeze_plot:
+        time.sleep(0.15)
+        st.rerun()
+    else:
+        st.info("⏸️ Visualización congelada para análisis. (Los datos siguen llegando en segundo plano)")
+
+else:
+    st.info("💡 Pulsa INICIAR para comenzar.")
